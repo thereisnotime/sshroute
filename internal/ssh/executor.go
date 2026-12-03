@@ -109,7 +109,7 @@ func BuildArgv(params config.SSHParams, parsed ParsedArgs) []string {
 	}
 
 	if params.ResolvedJump != nil {
-		argv = append(argv, "-o", "ProxyCommand="+buildProxyCommand(params.ResolvedJump))
+		argv = append(argv, "-o", "ProxyCommand="+buildProxyCommand(params.ResolvedJump, JumpMux))
 	} else if params.Jump != "" {
 		argv = append(argv, "-J", params.Jump)
 	}
@@ -121,8 +121,11 @@ func BuildArgv(params config.SSHParams, parsed ParsedArgs) []string {
 }
 
 // buildProxyCommand constructs an ssh ProxyCommand string from resolved jump params.
-func buildProxyCommand(jump *config.SSHParams) string {
+// mux adds connection sharing to this hop only: nested hops sit inside another
+// ProxyCommand string, where the %%C escaping would need another level.
+func buildProxyCommand(jump *config.SSHParams, mux JumpMuxSettings) string {
 	parts := []string{RealSSH}
+	parts = append(parts, jumpMuxArgs(mux)...)
 	if jump.Key != "" {
 		parts = append(parts, "-i", expandTilde(jump.Key))
 	}
@@ -130,7 +133,7 @@ func buildProxyCommand(jump *config.SSHParams) string {
 		parts = append(parts, "-p", fmt.Sprintf("%d", jump.Port))
 	}
 	if jump.ResolvedJump != nil {
-		nested := buildProxyCommand(jump.ResolvedJump)
+		nested := buildProxyCommand(jump.ResolvedJump, JumpMuxSettings{})
 		parts = append(parts, "-o", fmt.Sprintf("ProxyCommand=%s", nested))
 	} else if jump.Jump != "" {
 		parts = append(parts, "-J", jump.Jump)

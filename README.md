@@ -211,13 +211,21 @@ Detect the active network, resolve SSH parameters for `alias`, and exec the real
 | `--fallback` | `false` | Try every profile in priority order, retrying the next one only on a connection failure (exit 255). The route that worked last time is tried first, see [Route cache](#route-cache) |
 | `--no-cache` | `false` | Ignore and do not update the route cache for this run (same as `SSHROUTE_CACHE=0`) |
 | `--reconnect` | `false` | Supervise the connection and automatically reconnect when it drops, re-detecting the active network and re-resolving the route each time |
-| `--reconnect-delay` | `2s` | Wait between reconnect attempts when `--reconnect` is set |
+| `--reconnect-delay` | `2s` | Wait before reconnecting after a drop when `--reconnect` is set |
+| `--reconnect-max-delay` | `5m` | While the host stays unreachable, double the wait after each failed attempt up to this (`0` keeps it fixed at `--reconnect-delay`) |
 
-With `--reconnect`, sshroute keeps ssh alive across dropped connections (laptop sleep, WiFi handoff, roaming between networks). Because it re-detects the network on every reconnect, it follows you onto a different route: for example, sleeping on the LAN and waking on a hotspot reconnects over the public route instead of retrying the now-unreachable LAN address. A clean logout (exit 0) or an auth/remote-command failure stops the loop; only genuine connection drops reconnect. Reconnect runs ssh as a subprocess (like `--fallback`), so sshroute stays resident for the session; `SIGINT`/`SIGTERM` tears it down. Session state across the blip is your multiplexer's job (tmux/zellij); combine `--reconnect` with `-- tmux attach` or `-- zellij attach -c <name>` to land straight back in your session:
+With `--reconnect`, sshroute keeps ssh alive across dropped connections (laptop sleep, WiFi handoff, roaming between networks). Because it re-detects the network on every reconnect, it follows you onto a different route: for example, sleeping on the LAN and waking on a hotspot reconnects over the public route instead of retrying the now-unreachable LAN address. A clean logout (exit 0) or an auth/remote-command failure stops the loop; only genuine connection drops reconnect. Reconnect runs ssh as a subprocess (like `--fallback`), so sshroute stays resident for the session; `SIGINT`/`SIGTERM`/`SIGHUP` tears it down. Session state across the blip is your multiplexer's job (tmux/zellij); combine `--reconnect` with `-- tmux attach` or `-- zellij attach -c <name>` to land straight back in your session:
 
 ```sh
 sshroute connect myserver --reconnect --fallback -- zellij attach -c work
 ```
+
+A few things keep a reconnect loop from hammering the hosts it goes through:
+
+- **Backoff.** If the host stays down, the wait doubles after every failed attempt (2s, 4s, 8s, ... up to `--reconnect-max-delay`). A connection that held for at least a minute counts as a session that dropped, and the next reconnect waits only `--reconnect-delay` again.
+- **No orphans.** A loop stops instead of reconnecting once the terminal it was started in is gone (closed tab, killed Termux session) or its parent process has exited.
+- **Newest loop wins.** Each loop records its pid in `<state dir>/reconnect/`, keyed by the alias and the ssh arguments. If you start the same command again somewhere else, the older loop keeps its current connection but stops at its next drop instead of reconnecting next to the new one.
+- **No 0x0 clients.** When the ssh arguments ask for a remote pty (`-t`/`-tt`) and the local terminal has no size yet (a pty that nothing has sized, such as a terminal held by an app with no view attached), sshroute waits for a size before starting ssh. A zellij or tmux client on a 0x0 pty would shrink the shared session to 80x24 for everyone attached.
 
 ### `list`
 
@@ -364,6 +372,19 @@ Every host must have a `default` profile. Network profiles only need to specify 
 | `tags` | list | Tags for filtering with `sshroute list --tag` |
 
 `options` keys are merged from `default` into network profiles — network values override matching keys, non-overlapping keys are inherited.
+
+### Jump connection sharing
+
+Every ssh that goes through a jump host is a login on that jump host. With `--fallback`, `--reconnect` or a script that connects often, that is a lot of sessions on the jump host (and each one is a systemd-logind session there). sshroute therefore adds connection sharing to the jump hop of the `ProxyCommand` it builds: `ControlMaster=auto`, `ControlPersist=10m` and `ControlPath=~/.ssh/sshroute-%C`, plus `ServerAliveInterval=15`/`ServerAliveCountMax=3` so a dead shared connection is replaced within about 45 seconds. All connections through the same jump route then share one login on the jump host. Only the first hop is shared.
+
+```yaml
+jump_mux:
+  enabled: true      # default; or set SSHROUTE_JUMP_MUX=0 for one run
+  persist: 10m       # how long an idle shared connection stays up
+  dir: ~/.ssh        # where the control sockets go (path must stay under ~100 bytes)
+```
+
+If the socket path would be too long for a unix socket, or the dir contains spaces or shell characters, sharing is turned off for that run rather than breaking ssh.
 
 ### Route cache
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1491,5 +1492,87 @@ hosts:
 	}
 	if strings.Contains(out, "broken-a") || strings.Contains(out, "broken-b") {
 		t.Errorf("broken hosts should be skipped, got: %s", out)
+	}
+}
+
+func TestAttachmentLost(t *testing.T) {
+	onTTY := attachment{ppid: 10, tty: true}
+	cases := []struct {
+		name  string
+		start attachment
+		now   attachment
+		stop  bool
+	}{
+		{"same terminal and parent", onTTY, onTTY, false},
+		{"terminal hung up", onTTY, attachment{ppid: 10, tty: false}, true},
+		{"parent exited", onTTY, attachment{ppid: 1, tty: true}, true},
+		{"started without a terminal (service, script)", attachment{ppid: 10}, attachment{ppid: 10}, false},
+		{"script parent exited", attachment{ppid: 10}, attachment{ppid: 1}, true},
+	}
+	for _, c := range cases {
+		if got := c.start.lost(c.now) != ""; got != c.stop {
+			t.Errorf("%s: stop = %v, want %v", c.name, got, c.stop)
+		}
+	}
+}
+
+func TestLoopOwner(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	args := []string{"-tt", "bash", "-lc", "zellij attach -c p"}
+
+	first := claimLoop("amgul", args)
+	if first == nil {
+		t.Fatal("claimLoop returned nil with a writable state dir")
+	}
+	if first.superseded() {
+		t.Fatal("a fresh claim must not be superseded")
+	}
+	other := claimLoop("amgul", []string{"-tt", "bash", "-lc", "zellij attach -c toc"})
+	if first.superseded() {
+		t.Fatal("a loop for a different command must not supersede this one")
+	}
+	other.release()
+
+	// A newer loop for the same host and command (simulated with another pid).
+	first2 := &loopOwner{path: first.path, pid: first.pid + 1}
+	if err := os.WriteFile(first.path, []byte(strconv.Itoa(first2.pid)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !first.superseded() {
+		t.Fatal("the older loop should see it was superseded")
+	}
+	first.release() // not ours any more: must leave the newer claim alone
+	if _, err := os.Stat(first.path); err != nil {
+		t.Fatalf("release removed a newer loop's claim: %v", err)
+	}
+	first2.release()
+	if _, err := os.Stat(first.path); !os.IsNotExist(err) {
+		t.Fatalf("release should remove our own claim, stat err = %v", err)
+	}
+
+	var none *loopOwner
+	if none.superseded() {
+		t.Fatal("no tracking must never stop a loop")
+	}
+}
+
+func TestWantsTTY(t *testing.T) {
+	cases := map[string]struct {
+		args []string
+		want bool
+	}{
+		"-tt":                 {[]string{"-tt", "bash", "-lc", "zellij attach -c p"}, true},
+		"-t":                  {[]string{"-t", "htop"}, true},
+		"combined -At":        {[]string{"-At", "htop"}, true},
+		"-T":                  {[]string{"-T", "-o", "BatchMode=yes", "sh", "-c", "x"}, false},
+		"-o value with t":     {[]string{"-o", "StrictHostKeyChecking=no", "uptime"}, false},
+		"t in remote command": {[]string{"bash", "-tt"}, false},
+		"-l user then -t":     {[]string{"-l", "tom", "-t", "top"}, true},
+		"no args":             {nil, false},
+	}
+	for name, c := range cases {
+		if got := wantsTTY(c.args); got != c.want {
+			t.Errorf("%s: wantsTTY(%q) = %v, want %v", name, c.args, got, c.want)
+		}
 	}
 }

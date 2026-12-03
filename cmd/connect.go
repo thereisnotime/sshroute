@@ -13,12 +13,14 @@ import (
 	"github.com/thereisnotime/sshroute/internal/config"
 	"github.com/thereisnotime/sshroute/internal/network"
 	"github.com/thereisnotime/sshroute/internal/ssh"
+	"golang.org/x/term"
 )
 
 var (
 	fallback       bool
 	reconnect      bool
 	reconnectDelay time.Duration
+	reconnectMax   time.Duration
 )
 
 var connectCmd = &cobra.Command{
@@ -37,12 +39,16 @@ func runConnect(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("loading config: %w", err)
 	}
 	ssh.RealSSH = ssh.ResolveSSHBinary(cfg)
+	ssh.JumpMux = ssh.ResolveJumpMux(cfg)
 
 	if _, ok := cfg.Hosts[alias]; !ok {
 		return fmt.Errorf("host %q not found in config", alias)
 	}
 
 	parsed := ssh.ParsedArgs{Remaining: args[1:]}
+	if !dryRun && !reconnect {
+		waitForTerminalSize(context.Background(), parsed.Remaining)
+	}
 
 	if reconnect {
 		return runConnectReconnect(cfg, alias, parsed)
@@ -111,6 +117,36 @@ func dryRunOrder(cfg *config.Config, alias string, order []ssh.OrderEntry, parse
 // runConnectReconnect supervises the ssh subprocess and reconnects whenever it exits
 // with a connection failure (255), re-detecting the network and re-resolving the route
 // each cycle so the connection follows network changes. It composes with --fallback.
+// attachment is what the reconnect loop was started from: its parent process and
+// whether stdin was a terminal.
+type attachment struct {
+	ppid int
+	tty  bool
+}
+
+func currentAttachment() attachment {
+	return attachment{ppid: os.Getppid(), tty: term.IsTerminal(int(os.Stdin.Fd()))} // #nosec G115 -- a file descriptor always fits in int
+}
+
+// lost says why the loop should stop, or "" to keep going. A loop started on a
+// terminal stops once that terminal is gone (a hung-up tty is no longer a terminal);
+// any loop stops once the process that started it has exited and it was reparented.
+// Without this, a session closed under a running loop leaves it reconnecting with a
+// dead stdin, so every reconnect leaves a stray 0x0 pty login on the far end.
+func (a attachment) lost(now attachment) string {
+	if a.tty && !now.tty {
+		return "terminal is gone"
+	}
+	if a.ppid != now.ppid {
+		return "parent process exited"
+	}
+	return ""
+}
+
+// reconnectResetAfter: a connection that stayed up this long was a working session
+// that dropped, so the next reconnect waits only --reconnect-delay again.
+const reconnectResetAfter = time.Minute
+
 func runConnectReconnect(cfg *config.Config, alias string, parsed ssh.ParsedArgs) error {
 	if dryRun {
 		detectedNetwork, err := network.Detect(cfg.Networks)
@@ -131,10 +167,19 @@ func runConnectReconnect(cfg *config.Config, alias string, parsed ssh.ParsedArgs
 		return nil
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// SIGHUP too: when the terminal goes away (a closed Termux session, a dropped
+	// outer ssh) the loop must end instead of reconnecting with nobody attached.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
+	started := currentAttachment()
+	owner := claimLoop(alias, parsed.Remaining)
+	defer owner.release()
 
 	attempt := func() (int, error) {
+		waitForTerminalSize(ctx, parsed.Remaining)
+		if ctx.Err() != nil {
+			return -1, nil
+		}
 		detectedNetwork, err := network.Detect(cfg.Networks)
 		if err != nil {
 			return -1, fmt.Errorf("detecting network: %w", err)
@@ -143,15 +188,31 @@ func runConnectReconnect(cfg *config.Config, alias string, parsed ssh.ParsedArgs
 		return attemptOnce(ctx, cfg, alias, detectedNetwork, parsed)
 	}
 
-	code, err := ssh.Supervise(attempt, ssh.ReconnectConfig{Delay: reconnectDelay}, ctx.Done())
+	code, err := ssh.Supervise(attempt, ssh.ReconnectConfig{
+		Delay:      reconnectDelay,
+		MaxDelay:   reconnectMax,
+		ResetAfter: reconnectResetAfter,
+		KeepGoing: func() bool {
+			if why := started.lost(currentAttachment()); why != "" {
+				fmt.Fprintf(os.Stderr, "sshroute: %s, not reconnecting\n", why)
+				return false
+			}
+			if owner.superseded() {
+				fmt.Fprintf(os.Stderr, "sshroute: a newer sshroute is reconnecting to %s with the same command, leaving it to that one\n", alias)
+				return false
+			}
+			return true
+		},
+	}, ctx.Done())
 	if err != nil {
 		return err
 	}
 	if ctx.Err() != nil {
-		// Interrupted by SIGINT/SIGTERM — normal shutdown.
+		// Interrupted by SIGINT/SIGTERM/SIGHUP — normal shutdown.
 		return nil
 	}
 	if code != 0 {
+		owner.release() // os.Exit skips the deferred release
 		os.Exit(code)
 	}
 	return nil
@@ -189,5 +250,6 @@ func init() {
 	connectCmd.Flags().BoolVar(&fallback, "fallback", false, "try all profiles in priority order on connection failure")
 	connectCmd.Flags().BoolVar(&reconnect, "reconnect", false, "supervise the connection and reconnect on drop, re-detecting the route each time")
 	connectCmd.Flags().BoolVar(&noCache, "no-cache", false, "ignore and do not update the fallback route cache (also SSHROUTE_CACHE=0)")
-	connectCmd.Flags().DurationVar(&reconnectDelay, "reconnect-delay", 2*time.Second, "wait between reconnect attempts when --reconnect is set")
+	connectCmd.Flags().DurationVar(&reconnectDelay, "reconnect-delay", 2*time.Second, "wait before reconnecting after a drop when --reconnect is set")
+	connectCmd.Flags().DurationVar(&reconnectMax, "reconnect-max-delay", 5*time.Minute, "while the host stays unreachable, double the wait between reconnect attempts up to this (0 keeps it fixed at --reconnect-delay)")
 }

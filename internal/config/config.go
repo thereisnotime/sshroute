@@ -53,6 +53,18 @@ type Config struct {
 	Hosts     map[string]HostConfig        `yaml:"hosts"`
 	SSHBinary string                       `yaml:"ssh_binary,omitempty"`
 	Cache     CacheConfig                  `yaml:"cache,omitempty"`
+	JumpMux   JumpMuxConfig                `yaml:"jump_mux,omitempty"`
+}
+
+// JumpMuxConfig controls connection sharing on jump hops. Every field is optional;
+// the zero value means on, ControlPersist 10m, sockets in ~/.ssh.
+type JumpMuxConfig struct {
+	// Enabled turns jump connection sharing on or off. nil means on.
+	Enabled *bool `yaml:"enabled,omitempty"`
+	// Persist is ssh's ControlPersist for the shared jump connection, e.g. "10m", "1h", "yes".
+	Persist string `yaml:"persist,omitempty"`
+	// Dir is where the control sockets go. Empty means ~/.ssh.
+	Dir string `yaml:"dir,omitempty"`
 }
 
 // Route cache scopes. See CacheConfig.Scope.
