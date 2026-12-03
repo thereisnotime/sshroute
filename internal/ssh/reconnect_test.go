@@ -141,3 +141,83 @@ func TestRunContext(t *testing.T) {
 		}
 	})
 }
+
+func TestReconnectBackoff(t *testing.T) {
+	cfg := ReconnectConfig{Delay: 2 * time.Second, MaxDelay: 10 * time.Second, ResetAfter: time.Minute}
+	quick := time.Second
+	steps := []struct {
+		prev, ran, want time.Duration
+	}{
+		{0, quick, 2 * time.Second},                // first reconnect after a drop waits Delay
+		{2 * time.Second, quick, 4 * time.Second},  // failed again: double
+		{4 * time.Second, quick, 8 * time.Second},  // and again
+		{8 * time.Second, quick, 10 * time.Second}, // capped at MaxDelay
+		{10 * time.Second, quick, 10 * time.Second},
+		{10 * time.Second, 5 * time.Minute, 2 * time.Second}, // a session that held resets it
+	}
+	for i, s := range steps {
+		if got := cfg.nextDelay(s.prev, s.ran); got != s.want {
+			t.Errorf("step %d: nextDelay(%v, %v) = %v, want %v", i, s.prev, s.ran, got, s.want)
+		}
+	}
+
+	fixed := ReconnectConfig{Delay: 2 * time.Second}
+	if got := fixed.nextDelay(2*time.Second, quick); got != 2*time.Second {
+		t.Errorf("without MaxDelay the wait should stay at Delay, got %v", got)
+	}
+}
+
+func TestSuperviseBacksOff(t *testing.T) {
+	// A fake clock: every attempt "takes" one second, so none reaches ResetAfter.
+	clock := time.Unix(0, 0)
+	cfg := ReconnectConfig{
+		Delay:      time.Millisecond,
+		MaxDelay:   8 * time.Millisecond,
+		ResetAfter: time.Minute,
+		MaxTries:   6,
+		now:        func() time.Time { return clock },
+	}
+	var gaps []time.Duration
+	last := time.Time{}
+	attempt := func() (int, error) {
+		n := time.Now()
+		if !last.IsZero() {
+			gaps = append(gaps, n.Sub(last))
+		}
+		last = n
+		clock = clock.Add(time.Second)
+		return SSHConnectFailure, nil
+	}
+	if _, err := Supervise(attempt, cfg, nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(gaps) != 5 {
+		t.Fatalf("gaps = %d, want 5", len(gaps))
+	}
+	// waits should be 1, 2, 4, 8, 8 ms: the last ones must be clearly longer than the first
+	if gaps[4] < 6*time.Millisecond {
+		t.Errorf("backoff did not grow: gaps %v", gaps)
+	}
+}
+
+func TestSuperviseKeepGoing(t *testing.T) {
+	calls, asked := 0, 0
+	attempt := func() (int, error) {
+		calls++
+		return SSHConnectFailure, nil
+	}
+	cfg := ReconnectConfig{Delay: time.Millisecond, KeepGoing: func() bool {
+		asked++
+		return asked < 2 // allow one reconnect, then the terminal is "gone"
+	}}
+	code, err := Supervise(attempt, cfg, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if code != SSHConnectFailure {
+		t.Errorf("code = %d, want %d", code, SSHConnectFailure)
+	}
+	if calls != 2 {
+		t.Errorf("attempts = %d, want 2 (stop once KeepGoing says no)", calls)
+	}
+}
