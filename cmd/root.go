@@ -88,6 +88,7 @@ func runShadowMode() {
 		return
 	}
 	ssh.RealSSH = ssh.ResolveSSHBinary(cfg)
+	ssh.JumpMux = ssh.ResolveJumpMux(cfg)
 
 	// 2. Parse os.Args[1:] to extract alias and remaining flags.
 	parsed := ssh.ParseArgs(os.Args[1:])
