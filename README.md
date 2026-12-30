@@ -12,13 +12,14 @@
       <a href="https://github.com/thereisnotime/sshroute/actions/workflows/ci.yaml"><img src="https://github.com/thereisnotime/sshroute/actions/workflows/ci.yaml/badge.svg" alt="CI"></a><br>
       <a href="https://github.com/thereisnotime/sshroute/actions/workflows/release.yaml"><img src="https://github.com/thereisnotime/sshroute/actions/workflows/release.yaml/badge.svg" alt="Release"></a><br>
       <a href="https://github.com/thereisnotime/sshroute/actions/workflows/openspec-badge.yaml"><img src="https://github.com/thereisnotime/sshroute/actions/workflows/openspec-badge.yaml/badge.svg" alt="OpenSpec Badge"></a><br>
-      <a href="https://github.com/thereisnotime/sshroute/actions/workflows/scorecard.yaml"><img src="https://github.com/thereisnotime/sshroute/actions/workflows/scorecard.yaml/badge.svg" alt="Scorecard"></a>
+      <a href="https://github.com/thereisnotime/sshroute/actions/workflows/scorecard.yaml"><img src="https://github.com/thereisnotime/sshroute/actions/workflows/scorecard.yaml/badge.svg" alt="Scorecard"></a><br>
+      <a href="https://github.com/thereisnotime/sshroute/actions/workflows/codeql.yml"><img src="https://github.com/thereisnotime/sshroute/actions/workflows/codeql.yml/badge.svg" alt="CodeQL"></a>
     </td>
     <td>
       <a href="https://github.com/thereisnotime/sshroute/releases/latest"><img src="https://img.shields.io/github/v/release/thereisnotime/sshroute" alt="Latest Release"></a><br>
       <a href="https://codecov.io/gh/thereisnotime/sshroute"><img src="https://codecov.io/gh/thereisnotime/sshroute/branch/main/graph/badge.svg" alt="codecov"></a><br>
-      <a href="https://goreportcard.com/report/github.com/thereisnotime/sshroute"><img src="https://goreportcard.com/badge/github.com/thereisnotime/sshroute" alt="Go Report Card"></a><br>
-      <a href="https://pkg.go.dev/github.com/thereisnotime/sshroute"><img src="https://pkg.go.dev/badge/github.com/thereisnotime/sshroute.svg" alt="Go Reference"></a>
+      <a href="https://pkg.go.dev/github.com/thereisnotime/sshroute"><img src="https://pkg.go.dev/badge/github.com/thereisnotime/sshroute.svg" alt="Go Reference"></a><br>
+      <a href="CONTRIBUTORS.md"><img src="https://img.shields.io/github/contributors/thereisnotime/sshroute" alt="Contributors"></a>
     </td>
     <td>
       <a href="openspec/specs/"><img src="https://raw.githubusercontent.com/thereisnotime/sshroute/gh-pages/badges/number_of_specs.svg" alt="Specs"></a><br>
@@ -29,6 +30,7 @@
     <td>
       <a href="https://scorecard.dev/viewer/?uri=github.com/thereisnotime/sshroute"><img src="https://api.scorecard.dev/projects/github.com/thereisnotime/sshroute/badge" alt="OpenSSF Scorecard"></a><br>
       <a href="https://www.bestpractices.dev/projects/12389"><img src="https://www.bestpractices.dev/projects/12389/badge" alt="CII Best Practices"></a><br>
+      <a href="SECURITY.md"><img src="https://img.shields.io/badge/security-policy-blue.svg" alt="Security Policy"></a><br>
       <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License: Apache 2.0"></a>
     </td>
   </tr>
@@ -434,6 +436,7 @@ In-depth guides are in [`docs/`](docs/):
 | [Shell completion](docs/shell-completion.md) | Dynamic alias completion for bash, zsh, fish |
 | [Scripting and automation](docs/scripting.md) | Using `resolve` and `copy` in scripts and CI pipelines |
 | [Route cache](docs/route-cache.md) | How fallback remembers the last working route, state file format for other tools |
+| [Troubleshooting](docs/troubleshooting.md) | Error messages, wrong routes, and what to do about them |
 
 ## Output formats
 
@@ -453,6 +456,8 @@ sshroute network list -o json
 **Feedback and bug reports** — open an issue on [GitHub Issues](https://github.com/thereisnotime/sshroute/issues). Use the bug report template for unexpected behaviour and the feature request template for ideas.
 
 **Contributing** — see [CONTRIBUTING.md](CONTRIBUTING.md) for how to set up the project, run tests, and open a pull request. Security vulnerabilities should be reported privately via [GitHub Security Advisories](https://github.com/thereisnotime/sshroute/security/advisories/new).
+
+**Contributors**: everyone who helped is in [CONTRIBUTORS.md](CONTRIBUTORS.md). The [Code of Conduct](CODE_OF_CONDUCT.md) applies in all project spaces.
 
 ## Building from source
 

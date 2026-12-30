@@ -1,5 +1,7 @@
 # sshroute
 
+Layout and rules live in @AGENTS.md. Read that first.
+
 ## GitHub Actions
 
 Always pin actions to a full commit SHA, never use a tag or branch reference alone.
