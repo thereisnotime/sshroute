@@ -171,6 +171,9 @@ sshroute add myserver --host myserver.example.com --user alice --key ~/.ssh/id_e
 # Add a VPN-specific override
 sshroute add myserver --network vpn --host 10.8.0.50 --port 2222 --jump bastion.vpn
 
+# Change one field later; everything you don't pass stays as it is
+sshroute add myserver --network vpn --jump other-bastion.vpn
+
 # Connect — network is detected automatically
 sshroute connect myserver
 

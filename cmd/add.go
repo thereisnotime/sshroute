@@ -28,40 +28,58 @@ var addCmd = &cobra.Command{
 func runAdd(cmd *cobra.Command, args []string) error {
 	alias := args[0]
 
-	cfg, err := loadConfig()
+	doc, err := config.Open(cfgFile)
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
 	}
 
-	params := config.SSHParams{
-		Host:    addHost,
-		Port:    addPort,
-		User:    addUser,
-		Key:     addKey,
-		Jump:    addJump,
-		Comment: addComment,
-		Tags:    addTags,
+	params, exists, err := doc.Profile(alias, addNetwork)
+	if err != nil {
+		return fmt.Errorf("loading config: %w", err)
 	}
 
-	if cfg.Hosts == nil {
-		cfg.Hosts = make(map[string]config.HostConfig)
+	// A new profile takes every flag, defaults included. An existing one only
+	// takes the flags given on the command line, so fields add has no flag
+	// for (options) and fields left out keep their values.
+	given := func(name string) bool { return !exists || cmd.Flags().Changed(name) }
+	if given("host") {
+		params.Host = addHost
+	}
+	if given("port") {
+		params.Port = addPort
+	}
+	if given("user") {
+		params.User = addUser
+	}
+	if given("key") {
+		params.Key = addKey
+	}
+	if given("jump") {
+		params.Jump = addJump
+	}
+	if given("comment") {
+		params.Comment = addComment
+	}
+	if given("tags") {
+		params.Tags = addTags
 	}
 
-	if cfg.Hosts[alias] == nil {
-		cfg.Hosts[alias] = make(config.HostConfig)
+	if err := doc.SetProfile(alias, addNetwork, params); err != nil {
+		return err
 	}
-	cfg.Hosts[alias][addNetwork] = params
 
 	// When adding a non-default network profile, ensure a "default" profile
 	// exists so the config remains valid. If the host is brand new, seed the
 	// default from the same params.
 	if addNetwork != "default" {
-		if _, hasDefault := cfg.Hosts[alias]["default"]; !hasDefault {
-			cfg.Hosts[alias]["default"] = params
+		if _, hasDefault, _ := doc.Profile(alias, "default"); !hasDefault {
+			if err := doc.SetProfile(alias, "default", params); err != nil {
+				return err
+			}
 		}
 	}
 
-	if err := config.Save(cfgFile, cfg); err != nil {
+	if err := doc.Write(); err != nil {
 		return fmt.Errorf("saving config: %w", err)
 	}
 

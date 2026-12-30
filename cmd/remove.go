@@ -19,18 +19,16 @@ var removeCmd = &cobra.Command{
 func runRemove(cmd *cobra.Command, args []string) error {
 	alias := args[0]
 
-	cfg, err := loadConfig()
+	doc, err := config.Open(cfgFile)
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
 	}
 
-	if _, ok := cfg.Hosts[alias]; !ok {
+	if !doc.RemoveHost(alias) {
 		return fmt.Errorf("host %q not found in config", alias)
 	}
 
-	delete(cfg.Hosts, alias)
-
-	if err := config.Save(cfgFile, cfg); err != nil {
+	if err := doc.Write(); err != nil {
 		return fmt.Errorf("saving config: %w", err)
 	}
 

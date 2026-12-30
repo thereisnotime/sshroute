@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/thereisnotime/sshroute/internal/config"
 	"github.com/thereisnotime/sshroute/internal/ssh"
 )
@@ -279,13 +280,7 @@ func TestRunAdd_UpdateExisting(t *testing.T) {
 		},
 	})
 
-	addHost = "new.host"
-	addPort = 22
-	addUser = ""
-	addKey = ""
-	addJump = ""
-	addNetwork = "default"
-	defer func() { addHost = ""; addNetwork = "default" }()
+	setAddFlags(t, map[string]string{"host": "new.host"})
 
 	if err := runAdd(addCmd, []string{"srv"}); err != nil {
 		t.Fatalf("runAdd error: %v", err)
@@ -1491,5 +1486,140 @@ hosts:
 	}
 	if strings.Contains(out, "broken-a") || strings.Contains(out, "broken-b") {
 		t.Errorf("broken hosts should be skipped, got: %s", out)
+	}
+}
+
+// setAddFlags resets add's flags to their defaults and sets the given ones the
+// way the command line would, so Changed reports them. The flags are reset
+// again when the test ends.
+func setAddFlags(t *testing.T, flags map[string]string) {
+	t.Helper()
+	reset := func() {
+		addCmd.Flags().VisitAll(func(f *pflag.Flag) {
+			if sv, ok := f.Value.(pflag.SliceValue); ok {
+				_ = sv.Replace(nil)
+			} else {
+				_ = f.Value.Set(f.DefValue)
+			}
+			f.Changed = false
+		})
+	}
+	reset()
+	t.Cleanup(reset)
+	for name, value := range flags {
+		if err := addCmd.Flags().Set(name, value); err != nil {
+			t.Fatalf("setting --%s: %v", name, err)
+		}
+	}
+}
+
+const handWrittenConfig = `# my hosts
+networks: {}
+
+hosts:
+    srv:
+        default:
+            host: 1.2.3.4
+            port: 2222
+            user: alice
+            key: ~/.ssh/id_srv  # deploy key
+            tags: [prod, web]
+            options:
+                ServerAliveInterval: '15'
+
+    other:
+        default:
+            host: 5.6.7.8
+`
+
+func TestRunAdd_KeepsWhatWasNotGiven(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(handWrittenConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSHROUTE_CONFIG", path)
+	cfgFile = path
+
+	setAddFlags(t, map[string]string{"jump": "bastion"})
+	if err := runAdd(addCmd, []string{"srv"}); err != nil {
+		t.Fatalf("runAdd error: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(raw)
+	for _, want := range []string{
+		"# my hosts\nnetworks: {}\n\nhosts:\n",
+		"port: 2222\n",
+		"key: ~/.ssh/id_srv # deploy key\n",
+		"tags: [prod, web]\n",
+		"ServerAliveInterval: '15'\n",
+		"jump: bastion\n",
+		"\n\n    other:\n        default:\n            host: 5.6.7.8\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("config after add is missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestRunAdd_SymlinkedConfigStaysASymlink(t *testing.T) {
+	repo := t.TempDir()
+	target := filepath.Join(repo, "config.yaml")
+	if err := os.WriteFile(target, []byte(handWrittenConfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSHROUTE_CONFIG", link)
+	cfgFile = link
+
+	setAddFlags(t, map[string]string{"host": "9.9.9.9", "network": "vpn"})
+	if err := runAdd(addCmd, []string{"other"}); err != nil {
+		t.Fatalf("runAdd error: %v", err)
+	}
+
+	fi, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("config symlink was replaced by a regular file")
+	}
+	st, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o644 {
+		t.Errorf("target mode = %v, want 0644 kept", st.Mode().Perm())
+	}
+	cfg, err := config.Load(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Hosts["other"]["vpn"].Host != "9.9.9.9" {
+		t.Errorf("vpn profile not written through the symlink")
+	}
+}
+
+func TestRunRemove_KeepsTheRestOfTheFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(handWrittenConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSHROUTE_CONFIG", path)
+	cfgFile = path
+
+	if err := runRemove(removeCmd, []string{"other"}); err != nil {
+		t.Fatalf("runRemove error: %v", err)
+	}
+	raw, _ := os.ReadFile(path)
+	want := handWrittenConfig[:strings.Index(handWrittenConfig, "\n    other:")]
+	if string(raw) != want {
+		t.Errorf("remove changed more than the entry:\n--- got\n%s\n--- want\n%s", raw, want)
 	}
 }
