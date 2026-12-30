@@ -98,6 +98,10 @@ In addition:
 - Error messages are lowercase and do not end with punctuation (e.g. `"config not found"`, not `"Config not found."`).
 - No `Co-Authored-By` trailers in commits.
 
+## Credit and conduct
+
+Add yourself to [CONTRIBUTORS.md](CONTRIBUTORS.md) in the pull request that brings your change. The [Code of Conduct](CODE_OF_CONDUCT.md) applies in issues, reviews and discussions.
+
 ## License
 
 By contributing you agree that your work will be released under the [Apache 2.0 License](LICENSE).
