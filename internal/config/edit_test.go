@@ -305,3 +305,199 @@ func TestOpen_Errors(t *testing.T) {
 		})
 	}
 }
+
+// Regression tests for the review of #99.
+
+func TestDocument_DeepCommentStaysWithItsHost(t *testing.T) {
+	src := "hosts:\n  a:\n    default:\n      host: x\n      # old: y\n  b:\n    default:\n      host: z\n"
+	for _, alias := range []string{"a", "b"} {
+		t.Run(alias, func(t *testing.T) {
+			d, _ := openFixture(t, src)
+			p, _, _ := d.Profile(alias, "default")
+			p.User = "u"
+			if err := d.SetProfile(alias, "default", p); err != nil {
+				t.Fatal(err)
+			}
+			out, err := d.Bytes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := strings.Count(string(out), "# old: y"); n != 1 {
+				t.Errorf("comment appears %d times:\n%s", n, out)
+			}
+		})
+	}
+}
+
+func TestDocument_RefusesAnchorsAndAliases(t *testing.T) {
+	src := "hosts:\n  srv:\n    default: &base\n      host: a\n  srv2:\n    default: *base\n  srv3:\n    default:\n      <<: *base\n      port: 2\n"
+	for _, c := range []struct{ alias, network string }{{"srv", "default"}, {"srv2", "default"}, {"srv3", "default"}} {
+		d, path := openFixture(t, src)
+		if err := d.SetProfile(c.alias, c.network, SSHParams{Host: "b"}); err == nil {
+			t.Errorf("%s: expected a refusal", c.alias)
+		}
+		if raw, _ := os.ReadFile(path); string(raw) != src {
+			t.Errorf("%s: file changed", c.alias)
+		}
+	}
+
+	d, _ := openFixture(t, src)
+	d.RemoveHost("srv")
+	if _, err := d.Bytes(); err == nil {
+		t.Error("removing the anchor's host should not produce a file with a dangling alias")
+	}
+}
+
+func TestOpen_EmptyDocuments(t *testing.T) {
+	for _, src := range []string{"---\n", "--- # notes\n", "~\n", "null\n"} {
+		d, _ := openFixture(t, src)
+		if err := d.SetProfile("srv", "default", SSHParams{Host: "x"}); err != nil {
+			t.Fatalf("%q: %v", src, err)
+		}
+		out, err := d.Bytes()
+		if err != nil {
+			t.Fatalf("%q: %v", src, err)
+		}
+		cfg, err := decodeBytes(out)
+		if err != nil || cfg.Hosts["srv"]["default"].Host != "x" {
+			t.Errorf("%q: got %q (%v)", src, out, err)
+		}
+		if strings.Contains(src, "# notes") && !strings.Contains(string(out), "# notes") {
+			t.Errorf("%q: comment lost: %q", src, out)
+		}
+	}
+}
+
+func TestDocument_CommentOnlyFileKeepsComments(t *testing.T) {
+	src := "# my config\n# hosts:\n#   srv:\n"
+	d, _ := openFixture(t, src)
+	if err := d.SetProfile("srv", "default", SSHParams{Host: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := d.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := src + "\nhosts:\n  srv:\n    default:\n      host: x\n"
+	if string(out) != want {
+		t.Errorf("got:\n%s\nwant:\n%s", out, want)
+	}
+}
+
+func TestDocument_EmptyHostsAndMissingHostsAreSpliced(t *testing.T) {
+	for name, c := range map[string]struct{ src, want string }{
+		"null hosts": {
+			"networks:\n    vpn:\n        checks:\n            - type: interface\n              match: wg0\n\nhosts:  # mine\n\ncache:\n    ttl: 7d\n",
+			"networks:\n    vpn:\n        checks:\n            - type: interface\n              match: wg0\n\nhosts: # mine\n    srv:\n        default:\n            host: x\n\ncache:\n    ttl: 7d\n",
+		},
+		"no hosts key": {
+			"networks:\n    vpn:\n        checks:\n            - type: interface\n              match: wg0\n",
+			"networks:\n    vpn:\n        checks:\n            - type: interface\n              match: wg0\n\nhosts:\n    srv:\n        default:\n            host: x\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, _ := openFixture(t, c.src)
+			if err := d.SetProfile("srv", "default", SSHParams{Host: "x"}); err != nil {
+				t.Fatal(err)
+			}
+			out, err := d.Bytes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(out) != c.want {
+				t.Errorf("got:\n%s\nwant:\n%s", out, c.want)
+			}
+		})
+	}
+}
+
+func TestDocument_RemoveLastThenAdd(t *testing.T) {
+	src := "networks: {}\n\nhosts:\n  only:\n    default:\n      host: a\n\ncache:\n  ttl: 7d\n"
+	d, path := openFixture(t, src)
+	d.RemoveHost("only")
+	if err := d.Write(); err != nil {
+		t.Fatal(err)
+	}
+	d, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetProfile("new", "default", SSHParams{Host: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := d.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "networks: {}\n\nhosts:\n  new:\n    default:\n      host: b\n\ncache:\n  ttl: 7d\n"
+	if string(out) != want {
+		t.Errorf("got:\n%s\nwant:\n%s", out, want)
+	}
+}
+
+func TestDocument_CRLFStaysCRLF(t *testing.T) {
+	src := "hosts:\r\n  a:\r\n    default:\r\n      host: a\r\n  b:\r\n    default:\r\n      host: b\r\n"
+	d, _ := openFixture(t, src)
+	if err := d.SetProfile("a", "default", SSHParams{Host: "a", User: "u"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetProfile("c", "default", SSHParams{Host: "c"}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := d.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, crlf := strings.Count(string(out), "\n"), strings.Count(string(out), "\r\n"); n != crlf {
+		t.Errorf("mixed line endings (%d LF, %d CRLF):\n%q", n, crlf, out)
+	}
+}
+
+func TestResolveSymlinks_DotDotThroughSymlinkedDir(t *testing.T) {
+	// ~/.config -> dotfiles/config; dotfiles/config/sshroute/config.yaml -> ../../shared/sshroute.yaml
+	home := t.TempDir()
+	shared := filepath.Join(home, "dotfiles", "shared", "sshroute.yaml")
+	if err := os.MkdirAll(filepath.Dir(shared), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shared, []byte("hosts:\n  a:\n    default:\n      host: a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, "dotfiles", "config", "sshroute"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../shared/sshroute.yaml", filepath.Join(home, "dotfiles", "config", "sshroute", "config.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(home, "dotfiles", "config"), filepath.Join(home, ".config")); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := resolveSymlinks(filepath.Join(home, ".config", "sshroute", "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := filepath.EvalSymlinks(shared)
+	if got != want {
+		t.Errorf("resolved to %q, want %q", got, want)
+	}
+}
+
+func TestDocument_DropsGroupAndOtherWrite(t *testing.T) {
+	d, path := openFixture(t, editFixture)
+	if err := os.Chmod(path, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	d, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.RemoveHost("db")
+	if err := d.Write(); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ := os.Stat(path)
+	if fi.Mode().Perm() != 0o644 {
+		t.Errorf("mode = %v, want 0644", fi.Mode().Perm())
+	}
+}

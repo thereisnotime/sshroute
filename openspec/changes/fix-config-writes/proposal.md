@@ -13,7 +13,10 @@
 - Writes resolve symlinks first and replace the file the link points to, keeping its permissions. `config.Save` uses the same writer.
 - `add` starts from the existing profile and only overrides the flags given on the command line (`cmd.Flags().Changed`). A new profile still takes every flag with its default.
 - `remove` deletes only that host's lines (and one separating blank line).
-- The edited config is validated before it is written; an invalid result leaves the file untouched.
+- The edited config is validated before it is written, and the output must decode to exactly the edited config with the same comments; an invalid result leaves the file untouched.
+- Profiles that are YAML anchors, aliases or use merge keys (`<<`) are refused with an error, since editing them in place would change every entry that shares them.
+- Writes keep the file's mode but drop group and other write (the config can hold `exec` checks).
+- CRLF files stay CRLF; `---` / `null` documents and comment-only files are treated as empty configs and keep their comments.
 
 ## Capabilities
 

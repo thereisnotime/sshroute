@@ -4,6 +4,7 @@
 - [x] 1.2 Handle `hosts: {}` (the `sshroute init` starter) and `hosts:` with no value
 - [x] 1.3 `resolveSymlinks` (relative, chained and dangling links) and `writeAtomic` keeping the file mode
 - [x] 1.4 `Save` writes through symlinks
+- [x] 1.5 Review fixes: comment ownership by indentation plus a comment check before accepting a splice, refuse anchors/aliases/merge keys, `---`/`null`/comment-only files, splice into `hosts:` with no value or a missing hosts key, `..` in relative links, drop group/other write, keep CRLF
 
 ## 2. Commands
 

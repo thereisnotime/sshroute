@@ -35,6 +35,7 @@ type Document struct {
 	spans   map[string]lineSpan // alias -> the lines its entry occupies in src
 	aliases []string            // aliases in src order
 	col     int                 // column (0-based) of the host keys in src
+	step    int                 // indentation width used in src
 	dirty   map[string]bool     // aliases set or removed since Open
 }
 
@@ -70,7 +71,9 @@ func Open(path string) (*Document, error) {
 	default:
 		d.src = data
 		if fi, err := os.Stat(real); err == nil {
-			d.mode = fi.Mode().Perm()
+			// Keep the mode, but never leave the file writable by others:
+			// exec network checks in it run commands.
+			d.mode = fi.Mode().Perm() &^ 0o022
 		}
 	}
 
@@ -79,10 +82,22 @@ func Open(path string) (*Document, error) {
 		return nil, fmt.Errorf("parsing config file %q: %w", real, err)
 	}
 	if doc.Kind == 0 {
+		// Missing, empty or comments only. Keep the comments on the new
+		// document so neither the splice check nor a re-encode drops them.
 		doc = yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}}
+		var comments []string
+		for _, l := range splitLines(d.src) {
+			if isComment(l) {
+				comments = append(comments, strings.TrimSpace(l))
+			}
+		}
+		doc.HeadComment = strings.Join(comments, "\n")
 	}
 	d.doc = &doc
 	d.root = doc.Content[0]
+	if isNull(d.root) { // "---", "~", "null": an empty config, as Load treats it
+		toMapping(d.root)
+	}
 	if d.root.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("config file %q: top level is not a mapping", real)
 	}
@@ -107,6 +122,7 @@ func Open(path string) (*Document, error) {
 		d.hosts = v
 		d.indexHosts()
 	}
+	d.step = detectStep(d.root)
 	return d, nil
 }
 
@@ -167,7 +183,7 @@ func (d *Document) RemoveHost(alias string) bool {
 }
 
 // Bytes returns the file contents after the edits. The result always passes
-// Validate.
+// Validate and decodes to exactly the edited config.
 func (d *Document) Bytes() ([]byte, error) {
 	want, err := decodeConfig(d.doc)
 	if err != nil {
@@ -177,24 +193,37 @@ func (d *Document) Bytes() ([]byte, error) {
 		return nil, fmt.Errorf("config after edit is invalid: %w", err)
 	}
 
+	// The splice is only used if it means the same as the edited tree,
+	// comments included: line positions decide which host a comment line
+	// travels with, yaml.v3's own rules decide which node it is attached to,
+	// and the two can disagree.
 	if out, ok := d.splice(); ok {
-		got, err := decodeBytes(out)
-		if err == nil && reflect.DeepEqual(got, want) {
-			return out, nil
+		doc, err := parseDoc(out)
+		if err == nil {
+			got, err := decodeConfig(doc)
+			if err == nil && reflect.DeepEqual(got, want) && slicesEqual(commentsOf(doc), commentsOf(d.doc)) {
+				return out, nil
+			}
 		}
-		slog.Debug("config splice did not round-trip, re-encoding the whole file", "path", d.path, "err", err)
+		slog.Debug("config splice did not round-trip, re-encoding the whole file", "path", d.path)
 	}
 
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(d.indentStep())
+	enc.SetIndent(d.step)
 	if err := enc.Encode(d.doc); err != nil {
 		return nil, fmt.Errorf("encoding config: %w", err)
 	}
 	if err := enc.Close(); err != nil {
 		return nil, fmt.Errorf("encoding config: %w", err)
 	}
-	return buf.Bytes(), nil
+	out := buf.Bytes()
+	// Removing a host that holds an anchor other hosts refer to leaves an
+	// alias with nothing to point at; never write that.
+	if got, err := decodeBytes(out); err != nil || !reflect.DeepEqual(got, want) {
+		return nil, errors.New("the edit cannot be written without breaking the file (YAML anchors or aliases?); edit it by hand")
+	}
+	return out, nil
 }
 
 // Write saves the edits atomically to Path, keeping the file's permissions.
@@ -229,9 +258,10 @@ func (d *Document) indexHosts() {
 	for i := 0; i < n; i++ {
 		k := d.hosts.Content[2*i]
 		start := k.Line - 1
-		// Comment lines directly above the key belong to it (yaml.v3 parses
-		// them as the key's head comment and re-emits them with it).
-		for start > 0 && isComment(lines[start-1]) && indentOf(lines[start-1]) >= k.Column-1 {
+		// Comment lines directly above the key, at the key's own indentation,
+		// belong to it: yaml.v3 parses them as its head comment. Deeper ones
+		// stay with the entry above.
+		for start > 0 && isComment(lines[start-1]) && indentOf(lines[start-1]) == k.Column-1 {
 			start--
 		}
 		starts[i] = start
@@ -262,37 +292,19 @@ func (d *Document) indexHosts() {
 }
 
 // splice rebuilds the file from src, replacing only the dirty host entries.
-// ok is false when src has no block-style hosts section to splice into.
+// ok is false when the hosts section cannot be spliced (flow style with
+// entries, for example); Bytes then re-encodes the whole tree.
 func (d *Document) splice() ([]byte, bool) {
 	if len(d.src) == 0 || d.hosts == nil {
 		return nil, false
 	}
 	lines := splitLines(d.src)
-	if len(lines) > 0 && !strings.HasSuffix(lines[len(lines)-1], "\n") {
-		lines[len(lines)-1] += "\n"
+	eol := "\n"
+	if len(lines) > 0 && strings.HasSuffix(lines[0], "\r\n") {
+		eol = "\r\n"
 	}
-
-	hostsKey := d.root.Content[mapIndex(d.root, "hosts")]
-	step := d.indentStep()
-	col := hostsKey.Column - 1 + step
-	insertAt := -1 // line index where new aliases go
-	header := ""   // replacement for the hosts key line, if it must change
-
-	switch {
-	case d.spans != nil:
-		col = d.col
-		for _, s := range d.spans {
-			insertAt = max(insertAt, s.end)
-		}
-		// Keep the blank line between entries if the file uses one.
-		if hostsKey.Line > 0 && d.spacedEntries(lines) {
-			header = "\n"
-		}
-	case d.hosts.Style&yaml.FlowStyle != 0 && hostsKey.Line > 0 && d.hosts.Line == hostsKey.Line && isEmptyFlowValue(lines[hostsKey.Line-1]):
-		// "hosts: {}" as written by `sshroute init`.
-		insertAt = hostsKey.Line
-	default:
-		return nil, false
+	if len(lines) > 0 && !strings.HasSuffix(lines[len(lines)-1], "\n") {
+		lines[len(lines)-1] += eol
 	}
 
 	type edit struct {
@@ -300,7 +312,40 @@ func (d *Document) splice() ([]byte, bool) {
 		text string
 	}
 	var edits []edit
-	var added strings.Builder
+
+	hostsKey := d.root.Content[mapIndex(d.root, "hosts")]
+	col := hostsKey.Column - 1 + d.step
+	insertAt := 0 // line index where new aliases go
+	sep := ""     // goes before each new alias
+	prefix := ""  // goes before all new aliases
+
+	switch {
+	case d.spans != nil:
+		col = d.col
+		for _, s := range d.spans {
+			insertAt = max(insertAt, s.end)
+		}
+		if d.spacedEntries(lines) {
+			sep = "\n" // keep the blank line between entries if the file uses one
+		}
+	case hostsKey.Line > 0:
+		// A hosts key with no entries: "hosts:", "hosts: {}" (sshroute init),
+		// "hosts: ~". New aliases go right below it as a block.
+		header, ok := emptyHostsHeader(lines[hostsKey.Line-1])
+		if !ok {
+			return nil, false
+		}
+		insertAt = hostsKey.Line
+		edits = append(edits, edit{lineSpan{hostsKey.Line - 1, hostsKey.Line}, header})
+	default:
+		// No hosts key in the file yet (or only comments): append one.
+		col = d.step
+		insertAt = len(lines)
+		if insertAt > 0 && !isBlank(lines[insertAt-1]) {
+			prefix = "\n"
+		}
+		prefix += "hosts:\n"
+	}
 
 	for _, alias := range d.aliases {
 		if !d.dirty[alias] {
@@ -308,46 +353,77 @@ func (d *Document) splice() ([]byte, bool) {
 		}
 		text := ""
 		if i := mapIndex(d.hosts, alias); i >= 0 {
-			text = encodeEntry(d.hosts.Content[i], d.hosts.Content[i+1], col, step)
+			text = encodeEntry(d.hosts.Content[i], d.hosts.Content[i+1], col, d.step)
 		}
 		edits = append(edits, edit{d.spans[alias], text})
 	}
+
+	var added strings.Builder
 	for i := 0; i < len(d.hosts.Content); i += 2 {
 		k := d.hosts.Content[i]
 		if _, existed := d.spans[k.Value]; existed || !d.dirty[k.Value] {
 			continue
 		}
-		if d.spans != nil {
-			added.WriteString(header)
+		if added.Len() == 0 {
+			added.WriteString(prefix)
 		}
-		added.WriteString(encodeEntry(k, d.hosts.Content[i+1], col, step))
+		added.WriteString(sep)
+		added.WriteString(encodeEntry(k, d.hosts.Content[i+1], col, d.step))
 	}
 	if added.Len() > 0 {
 		edits = append(edits, edit{lineSpan{insertAt, insertAt}, added.String()})
-		if d.spans == nil {
-			edits = append(edits, edit{lineSpan{hostsKey.Line - 1, hostsKey.Line}, lines[hostsKey.Line-1][:indentOf(lines[hostsKey.Line-1])] + "hosts:\n"})
-		}
 	}
 
-	// A removed entry takes one of its separating blank lines with it.
+	// A removed entry takes the blank line that separated it from a
+	// neighbouring host with it, but not one that separates the hosts from
+	// the next section.
+	first := len(lines)
+	for _, sp := range d.spans {
+		first = min(first, sp.start)
+	}
 	for i, e := range edits {
 		if e.text != "" || e.span.start == e.span.end {
 			continue
 		}
+		blankBefore := e.span.start > 0 && isBlank(lines[e.span.start-1])
+		blankAfter := e.span.end < len(lines) && isBlank(lines[e.span.end])
+		hostBefore := e.span.start > first
 		switch {
-		case e.span.start > 0 && isBlank(lines[e.span.start-1]):
-			edits[i].span.start--
-		case e.span.end < len(lines) && isBlank(lines[e.span.end]):
+		case blankAfter && d.hostAfter(lines, e.span.end):
 			edits[i].span.end++
+		case blankBefore && hostBefore:
+			edits[i].span.start--
 		}
 	}
 
-	sort.SliceStable(edits, func(i, j int) bool { return edits[i].span.start > edits[j].span.start })
+	// Bottom up, so earlier line indexes stay valid. An insert sorts before a
+	// replacement that starts on the same line.
+	sort.SliceStable(edits, func(i, j int) bool {
+		if edits[i].span.start != edits[j].span.start {
+			return edits[i].span.start > edits[j].span.start
+		}
+		return edits[i].span.end < edits[j].span.end
+	})
 	for _, e := range edits {
-		repl := splitLines([]byte(e.text))
+		text := e.text
+		if eol != "\n" {
+			text = strings.ReplaceAll(text, "\n", eol)
+		}
+		repl := splitLines([]byte(text))
 		lines = append(lines[:e.span.start], append(repl, lines[e.span.end:]...)...)
 	}
 	return []byte(strings.Join(lines, "")), true
+}
+
+// hostAfter reports whether the first non-blank line at or after i is
+// another host entry (indented like the host keys).
+func (d *Document) hostAfter(lines []string, i int) bool {
+	for ; i < len(lines); i++ {
+		if !isBlank(lines[i]) {
+			return indentOf(lines[i]) >= d.col
+		}
+	}
+	return false
 }
 
 // spacedEntries reports whether host entries in src are separated by blank lines.
@@ -361,23 +437,34 @@ func (d *Document) spacedEntries(lines []string) bool {
 	return false
 }
 
-// indentStep guesses the file's indentation width from the hosts section,
-// falling back to 2.
-func (d *Document) indentStep() int {
-	if d.hosts != nil && len(d.src) > 0 {
-		for i := 0; i+1 < len(d.hosts.Content); i += 2 {
-			k, v := d.hosts.Content[i], d.hosts.Content[i+1]
+// detectStep guesses the indentation width from the first block mapping
+// nested under another (hosts first, then the whole file), falling back to 2.
+func detectStep(root *yaml.Node) int {
+	var find func(n *yaml.Node) int
+	find = func(n *yaml.Node) int {
+		if n.Kind != yaml.MappingNode || n.Style&yaml.FlowStyle != 0 {
+			return 0
+		}
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k, v := n.Content[i], n.Content[i+1]
 			if v.Kind == yaml.MappingNode && v.Style&yaml.FlowStyle == 0 && len(v.Content) > 0 && v.Content[0].Line > k.Line {
 				if step := v.Content[0].Column - k.Column; step > 0 {
 					return step
 				}
 			}
-		}
-		if hk := mapIndex(d.root, "hosts"); hk >= 0 && len(d.hosts.Content) > 0 && d.hosts.Style&yaml.FlowStyle == 0 {
-			if step := d.hosts.Content[0].Column - d.root.Content[hk].Column; step > 0 {
+			if step := find(v); step > 0 {
 				return step
 			}
 		}
+		return 0
+	}
+	if h := mapValue(root, "hosts"); h != nil {
+		if step := find(h); step > 0 {
+			return step
+		}
+	}
+	if step := find(root); step > 0 {
+		return step
 	}
 	return 2
 }
@@ -465,6 +552,14 @@ func childMapping(m *yaml.Node, key string) (*yaml.Node, error) {
 		m.Content = append(m.Content, strNode(key), v)
 		return v, nil
 	}
+	switch {
+	case v.Kind == yaml.AliasNode:
+		return nil, fmt.Errorf("is a YAML alias (*%s); edit it by hand", v.Value)
+	case v.Anchor != "":
+		return nil, fmt.Errorf("has a YAML anchor (&%s) other entries may share; edit it by hand", v.Anchor)
+	case mapIndex(v, "<<") >= 0:
+		return nil, errors.New("uses a YAML merge key (<<); edit it by hand")
+	}
 	if isNull(v) {
 		toMapping(v)
 	}
@@ -521,7 +616,7 @@ func decodeConfig(doc *yaml.Node) (*Config, error) {
 	return &cfg, nil
 }
 
-func decodeBytes(b []byte) (*Config, error) {
+func parseDoc(b []byte) (*yaml.Node, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(b, &doc); err != nil {
 		return nil, err
@@ -529,7 +624,49 @@ func decodeBytes(b []byte) (*Config, error) {
 	if doc.Kind == 0 {
 		return nil, errors.New("empty document")
 	}
-	return decodeConfig(&doc)
+	return &doc, nil
+}
+
+func decodeBytes(b []byte) (*Config, error) {
+	doc, err := parseDoc(b)
+	if err != nil {
+		return nil, err
+	}
+	return decodeConfig(doc)
+}
+
+// commentsOf returns every comment line in the tree, trimmed and sorted, so
+// two trees can be compared regardless of which node a comment hangs on.
+func commentsOf(n *yaml.Node) []string {
+	var out []string
+	var walk func(n *yaml.Node)
+	walk = func(n *yaml.Node) {
+		for _, c := range []string{n.HeadComment, n.LineComment, n.FootComment} {
+			for _, l := range strings.Split(c, "\n") {
+				if l = strings.TrimSpace(l); l != "" {
+					out = append(out, l)
+				}
+			}
+		}
+		for _, c := range n.Content {
+			walk(c)
+		}
+	}
+	walk(n)
+	sort.Strings(out)
+	return out
+}
+
+func slicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // ---------------------------------------------------------------------------
@@ -560,18 +697,28 @@ func isComment(l string) bool { return strings.HasPrefix(strings.TrimSpace(l), "
 
 func indentOf(l string) int { return len(l) - len(strings.TrimLeft(l, " ")) }
 
-// isEmptyFlowValue reports whether a "key: {}" line has nothing else on it
-// apart from an optional comment.
-func isEmptyFlowValue(l string) bool {
-	_, v, ok := strings.Cut(l, ":")
+// emptyHostsHeader takes a "hosts:" line whose value is empty ("", "{}",
+// "~", "null") and returns it as a plain "hosts:" line for a block mapping,
+// keeping any trailing comment. ok is false for any other value.
+func emptyHostsHeader(l string) (string, bool) {
+	eol := l[len(strings.TrimRight(l, "\r\n")):]
+	key, rest, ok := strings.Cut(strings.TrimRight(l, "\r\n"), ":")
 	if !ok {
-		return false
+		return "", false
 	}
-	v = strings.TrimSpace(v)
-	if c := strings.Index(v, "#"); c >= 0 {
-		v = strings.TrimSpace(v[:c])
+	value, comment := rest, ""
+	if i := strings.Index(rest, "#"); i >= 0 {
+		value, comment = rest[:i], rest[i:]
 	}
-	return v == "{}"
+	switch strings.TrimSpace(value) {
+	case "", "{}", "~", "null", "Null", "NULL":
+	default:
+		return "", false
+	}
+	if comment != "" {
+		comment = " " + comment
+	}
+	return key + ":" + comment + eol, true
 }
 
 // ---------------------------------------------------------------------------
@@ -599,7 +746,13 @@ func resolveSymlinks(path string) (string, error) {
 			return "", fmt.Errorf("reading symlink %q: %w", p, err)
 		}
 		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(p), target)
+			// ".." in the target is relative to the real directory, not to
+			// the path we came through, as the kernel resolves it.
+			dir := filepath.Dir(p)
+			if real, err := filepath.EvalSymlinks(dir); err == nil {
+				dir = real
+			}
+			target = filepath.Join(dir, target)
 		}
 		p = target
 	}

@@ -23,6 +23,10 @@
 - **WHEN** the resulting config fails validation
 - **THEN** the command fails and the file is left unchanged
 
+#### Scenario: Shared profile
+- **WHEN** the profile to update is a YAML anchor, an alias, or uses a merge key (`<<`)
+- **THEN** the command fails with an error asking to edit the file by hand, and the file is left unchanged
+
 ### Requirement: remove — delete a host entry
 `sshroute remove <alias>` SHALL remove all profiles for the alias from the config. Fails if the alias does not exist. Only the lines of that alias's entry (and one separating blank line) SHALL be removed; a symlinked config SHALL stay a symlink.
 
