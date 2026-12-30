@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [0.2.14](https://github.com/thereisnotime/sshroute/compare/v0.2.13...v0.2.14) (2026-12-30)
+
+
+### Bug Fixes
+
+* **config:** handle comments, anchors and odd file shapes when editing ([42188de](https://github.com/thereisnotime/sshroute/commit/42188ded3c5ad6ad25c566bc29015b5011f5197b))
+* **config:** keep the config file intact on add and remove ([4f90311](https://github.com/thereisnotime/sshroute/commit/4f903116fb7b35f3dcf43c6e7ddb9bd3dc1056cb))
+* **config:** keep the config file intact on add and remove ([8f86ae6](https://github.com/thereisnotime/sshroute/commit/8f86ae6321edbbc0375669837d8d432273308f6b))
+* **deps:** bump Go to 1.27.5 and golang.org/x/net to v0.64.0 ([d8b48dc](https://github.com/thereisnotime/sshroute/commit/d8b48dcd0acabc4a876ca9184059e7044a010c80))
+
 ## [0.2.13](https://github.com/thereisnotime/sshroute/compare/v0.2.12...v0.2.13) (2026-11-14)
 
 
