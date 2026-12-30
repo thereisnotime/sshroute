@@ -102,8 +102,13 @@ func Load(path string) (*Config, error) {
 }
 
 // Save marshals cfg to YAML and writes it atomically to path.
-// If path is empty, DefaultConfigPath is used.
+// If path is empty, DefaultConfigPath is used. A symlinked path stays a
+// symlink: the file it points to is replaced.
 // Parent directories are created with mode 0700; the file is written with mode 0600.
+//
+// Save writes cfg as a whole, so comments and layout of an existing file are
+// lost and Key paths are written as they are held in cfg (Load expands "~").
+// To change an existing file, use Open and Document.Write instead.
 func Save(path string, cfg *Config) error {
 	if path == "" {
 		var err error
@@ -113,53 +118,20 @@ func Save(path string, cfg *Config) error {
 		}
 	}
 
-	slog.Debug("saving config", "path", path)
-
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("creating config directory %q: %w", dir, err)
+	real, err := resolveSymlinks(path)
+	if err != nil {
+		return err
 	}
+	slog.Debug("saving config", "path", real)
 
 	data, err := yaml.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("marshaling config: %w", err)
 	}
-
-	// Write atomically: temp file in the same directory, then rename.
-	tmp, err := os.CreateTemp(dir, ".sshroute-config-*.yaml.tmp")
-	if err != nil {
-		return fmt.Errorf("creating temp file in %q: %w", dir, err)
+	if err := writeAtomic(real, data, 0o600); err != nil {
+		return err
 	}
-	tmpName := tmp.Name()
-
-	// Clean up the temp file on any error path.
-	committed := false
-	defer func() {
-		if !committed {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("setting permissions on temp file: %w", err)
-	}
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("writing config to temp file: %w", err)
-	}
-
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("closing temp file: %w", err)
-	}
-
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("renaming temp file to %q: %w", path, err)
-	}
-
-	committed = true
-	slog.Debug("config saved successfully", "path", path)
+	slog.Debug("config saved successfully", "path", real)
 	return nil
 }
 
